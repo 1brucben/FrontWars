@@ -293,15 +293,15 @@ export class DefaultConfig implements Config {
   }
 
   defensePostRange(): number {
-    return 30;
+    return 40;
   }
 
   defensePostDefenseBonus(): number {
-    return 5;
+    return 8;
   }
 
   defensePostSpeedBonus(): number {
-    return 3;
+    return 4;
   }
 
   playerTeams(): TeamCountConfig {
@@ -584,16 +584,16 @@ export class DefaultConfig implements Config {
     const type = gm.terrainType(tileToConquer);
     switch (type) {
       case TerrainType.Plains:
-        mag = 80;
-        speed = 16.5;
+        mag = 1;
+        speed = .8;
         break;
       case TerrainType.Highland:
-        mag = 100;
-        speed = 20;
+        mag = 1.1;
+        speed = 1;
         break;
       case TerrainType.Mountain:
-        mag = 120;
-        speed = 25;
+        mag = 1.2;
+        speed = 1.2;
         break;
       default:
         throw new Error(`terrain type ${type} not supported`);
@@ -623,53 +623,65 @@ export class DefaultConfig implements Config {
         attacker.type() === PlayerType.Human &&
         defender.type() === PlayerType.Bot
       ) {
-        mag *= 0.8;
+        mag *= 0.6;
       }
       if (
         attacker.type() === PlayerType.FakeHuman &&
         defender.type() === PlayerType.Bot
       ) {
-        mag *= 0.8;
+        mag *= 0.6;
       }
     }
-
-    let largeLossModifier = 1;
-    if (attacker.numTilesOwned() > 100_000) {
-      largeLossModifier = Math.sqrt(100_000 / attacker.numTilesOwned());
+    if (attacker.type() === PlayerType.Bot) {
+      speed *= 10; // slow bot attacks
     }
-    let largeSpeedMalus = 1;
-    if (attacker.numTilesOwned() > 75_000) {
-      // sqrt is only exponent 1/2 which doesn't slow enough huge players
-      largeSpeedMalus = (75_000 / attacker.numTilesOwned()) ** 0.6;
-    }
-
     if (defender.isPlayer()) {
-      return {
-        attackerTroopLoss:
-          within(defender.troops() / attackTroops, 0.6, 2) *
-          mag *
-          0.8 *
-          largeLossModifier *
-          (defender.isTraitor() ? this.traitorDefenseDebuff() : 1),
-        defenderTroopLoss: defender.troops() / defender.numTilesOwned(),
-        tilesPerTickUsed:
-          within(defender.troops() / (5 * attackTroops), 0.2, 1.5) *
+    // --- Defender losses ---
+    // Defender loses troops proportional to troop density (troops per tile).
+      const defenderTroopLoss = defender.troops() / defender.numTilesOwned();
+
+      // baseline troop losses per pixel
+      const baseTroopLoss = 10;
+      // baseline KDR ratio
+      const attackLossModifier = 1.35;
+      // --- Kill–Death Ratio (KDR) ---
+      // Defines how many attacker troops die per defender troop lost.
+      const KDR = mag * attackLossModifier;
+      const attackerTroopLoss =
+    mag * baseTroopLoss + defenderTroopLoss *
+      KDR *
+      (defender.isTraitor() ? this.traitorDefenseDebuff() : 1);
+
+      // --- Speed ---
+      // Speed increases on open terrain and decreases on highlands/mountains.
+      // Fallout and defense posts reduce speed multiplicatively.
+      const tilesPerTickUsed =
+          45 *
+          within(defenderTroopLoss, 3, 50) ** 0.2 *
+          (10_000 / attackTroops) ** 0.225 *
           speed *
-          largeSpeedMalus *
-          (defender.isTraitor() ? this.traitorSpeedDebuff() : 1),
+          within(defender.troops() / attackTroops, 0.1, 20) ** 0.37;
+      return {
+        attackerTroopLoss,
+        defenderTroopLoss,
+        tilesPerTickUsed,
       };
     } else {
+    // --- Attacking neutral (Terra Nullius) tiles ---
+      const defenderTroopLoss = 0;
+      const attackerTroopLoss =
+      12 * mag;
+
+      const tilesPerTickUsed =
+      492 * speed * Math.pow(Math.max(attackTroops, 1), -0.3);
+
       return {
-        attackerTroopLoss:
-          attacker.type() === PlayerType.Bot ? mag / 10 : mag / 5,
-        defenderTroopLoss: 0,
-        tilesPerTickUsed: within(
-          (2000 * Math.max(10, speed)) / attackTroops,
-          5,
-          100,
-        ),
+        attackerTroopLoss,
+        defenderTroopLoss,
+        tilesPerTickUsed,
       };
     }
+
   }
 
   attackTilesPerTick(
@@ -679,13 +691,9 @@ export class DefaultConfig implements Config {
     numAdjacentTilesWithEnemy: number,
   ): number {
     if (defender.isPlayer()) {
-      return (
-        within(((5 * attackTroops) / defender.troops()) * 2, 0.01, 0.5) *
-        numAdjacentTilesWithEnemy *
-        3
-      );
+      return 10 * numAdjacentTilesWithEnemy;
     } else {
-      return numAdjacentTilesWithEnemy * 2;
+      return 12 * numAdjacentTilesWithEnemy;
     }
   }
 
@@ -736,7 +744,7 @@ export class DefaultConfig implements Config {
     const maxTroops =
       player.type() === PlayerType.Human && this.infiniteTroops()
         ? 1_000_000_000
-        : 2 * (Math.pow(player.numTilesOwned(), 0.6) * 1000 + 50000) +
+        : (player.numTilesOwned() * 30 + 50000) +
           player
             .units(UnitType.City)
             .map((city) => city.level())
@@ -765,26 +773,29 @@ export class DefaultConfig implements Config {
 
   troopIncreaseRate(player: Player): number {
     const max = this.maxTroops(player);
-
-    let toAdd = 10 + Math.pow(player.troops(), 0.73) / 4;
-
-    const ratio = 1 - player.troops() / max;
-    toAdd *= ratio;
+    //population grows proportional to current population with growth decreasing as it approaches max
+    // smaller countries recieve a boost to pop growth to speed up early game
+    const baseAdditionRate = 10;
+    const basePopGrowthRate = 1200 / max + 1 / 200;
+    let toAdd = baseAdditionRate + basePopGrowthRate * player.troops();
+    const totalPop = player.troops();
+    const ratio = Math.max(1 - totalPop / max, 0);
+    toAdd *= ratio ** 1.222;
 
     if (player.type() === PlayerType.Bot) {
-      toAdd *= 0.6;
+      toAdd *= 0.7;
     }
 
     if (player.type() === PlayerType.FakeHuman) {
       switch (this._gameConfig.difficulty) {
         case Difficulty.Easy:
-          toAdd *= 0.9;
+          toAdd *= 0.7;
           break;
         case Difficulty.Medium:
-          toAdd *= 1;
+          toAdd *= .8;
           break;
         case Difficulty.Hard:
-          toAdd *= 1.1;
+          toAdd *= 1.0;
           break;
         case Difficulty.Impossible:
           toAdd *= 1.2;
